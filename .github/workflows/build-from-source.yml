@@ -10,7 +10,10 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    # macos-latest 现指向 macos-26（同为 arm64，属于另一批镜像池）。
+    # 若此标签也长期排队，可改回 macos-15 或换时段重试。
+    runs-on: macos-latest
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4
