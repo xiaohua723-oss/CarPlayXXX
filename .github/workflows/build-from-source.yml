@@ -7,6 +7,11 @@ on:
         description: 'Bundle ID（默认按官方约定 com.hanlinzhou.SameDeviceCarPlayPoC）'
         required: false
         default: 'com.hanlinzhou.SameDeviceCarPlayPoC'
+      skip_patches:
+        description: '跳过所有补丁（用来验证原始源码能否编译，排障用）'
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   build:
@@ -74,6 +79,7 @@ jobs:
 
       # ---------- 应用 BMS 断流补丁 ----------
       - name: 应用 BMS 断流修复补丁
+        if: ${{ !inputs.skip_patches }}
         run: |
           cd "$SRC_DIR"
           PATCH="$GITHUB_WORKSPACE/patch_repo.py"
@@ -98,10 +104,19 @@ jobs:
         run: |
           cd "$SRC_DIR"
           set -o pipefail
-          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
-            -configuration Release -sdk iphoneos \
-            CODE_SIGNING_ALLOWED=NO \
-            -derivedDataPath build/source 2>&1 | tail -80
+          if xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+               -configuration Release -sdk iphoneos \
+               CODE_SIGNING_ALLOWED=NO \
+               -derivedDataPath build/source > build.log 2>&1; then
+            echo "** BUILD SUCCEEDED **"
+            tail -5 build.log
+          else
+            echo "=== 编译失败：错误摘要 ==="
+            grep -n -E "error:|fatal error" build.log | head -50 || true
+            echo "=== 最后 40 行 ==="
+            tail -40 build.log
+            exit 1
+          fi
 
       # ---------- 打包 ----------
       - name: 打包 IPA
@@ -124,3 +139,11 @@ jobs:
           name: CarWithin-bmsfix-ipa
           path: ${{ env.SRC_DIR }}/CarWithin-source-bmsfix-unsigned.ipa
           retention-days: 7
+
+      - name: 失败时上传编译日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ env.SRC_DIR }}/build.log
+          retention-days: 3
