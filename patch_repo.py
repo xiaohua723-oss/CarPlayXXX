@@ -165,6 +165,105 @@ SET_RECEIVING_ANCHOR = (
     "        if active { beginBMSSessionIfNeeded() } else { finishBMSSession() }\n"
 )
 
+# ---- 补丁三：加速 1.0.9 的「检测到仪表自动投屏」触发 ----
+AUTOSTART_FIXES = [
+    (
+        "ReceiverViewController.swift",
+        "    private func ensureInstrumentAutoStartTimer() {\n"
+        "        guard instrumentAutoStartSwitch.isOn, UIApplication.shared.applicationState == .active else {\n"
+        "            instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil\n"
+        "            return\n"
+        "        }\n"
+        "        guard instrumentAutoStartTimer == nil else { return }\n"
+        "        instrumentAutoStartTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in\n"
+        "            self?.probeInstrumentAutoStart()\n"
+        "        }\n"
+        "    }\n",
+        "    private func ensureInstrumentAutoStartTimer() {\n"
+        "        guard instrumentAutoStartSwitch.isOn, UIApplication.shared.applicationState == .active else {\n"
+        "            instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil\n"
+        "            return\n"
+        "        }\n"
+        "        if instrumentAutoStartTimer == nil {\n"
+        "            // 1 秒轮询；用 .common 模式，避免滚动/交互时计时器停表。\n"
+        "            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in\n"
+        "                self?.probeInstrumentAutoStart()\n"
+        "            }\n"
+        "            RunLoop.main.add(timer, forMode: .common)\n"
+        "            instrumentAutoStartTimer = timer\n"
+        "        }\n"
+        "        // 计时器刚建立、切换模式或回到前台时立刻探测一次，不等第一个 tick。\n"
+        "        probeInstrumentAutoStart()\n"
+        "    }\n",
+        "// 1 秒轮询；用 .common 模式",
+    ),
+    (
+        "ReceiverViewController.swift",
+        "        DispatchQueue.global(qos: .utility).async { [weak self] in\n"
+        "            let verified = endpoint.targets.contains {\n"
+        "                if let mode = endpoint.ninebot {\n"
+        "                    return NinebotOutput.verifyInstrument(localIP: endpoint.local, targetIP: $0, mode: mode)\n"
+        "                }\n"
+        "                let hello = endpoint.shouqu ? (try? ShouquProtocol.hello) : nil\n"
+        "                return PxcAutoStartProbe.verify(localIP: endpoint.local, targetIP: $0,\n"
+        "                                                phoneType: endpoint.phoneType, hello: hello)\n"
+        "            }\n",
+        "        DispatchQueue.global(qos: .userInitiated).async { [weak self] in\n"
+        "            let verified = ReceiverViewController.verifyAnyInstrument(local: endpoint.local, targets: endpoint.targets,\n"
+        "                                                                    phoneType: endpoint.phoneType, ninebot: endpoint.ninebot,\n"
+        "                                                                    shouqu: endpoint.shouqu)\n",
+        "verifyAnyInstrument(local:",
+    ),
+    (
+        "ReceiverViewController.swift",
+        "    @objc private func modeChanged() {\n        ensureInstrumentAutoStartTimer()",
+        "    /// 多个候选地址并行探测，命中即返回；比逐个串行探测快一倍以上。\n"
+        "    private static func verifyAnyInstrument(local: String, targets: [String], phoneType: PxcAutoStartProbe.PhoneType,\n"
+        "                                            ninebot: NinebotOutput.Mode?, shouqu: Bool) -> Bool {\n"
+        "        let lock = NSLock()\n"
+        "        var hit = false\n"
+        "        let group = DispatchGroup()\n"
+        "        for target in targets {\n"
+        "            group.enter()\n"
+        "            DispatchQueue.global(qos: .userInitiated).async {\n"
+        "                let ok: Bool\n"
+        "                if let mode = ninebot {\n"
+        "                    ok = NinebotOutput.verifyInstrument(localIP: local, targetIP: target, mode: mode)\n"
+        "                } else {\n"
+        "                    let hello = shouqu ? (try? ShouquProtocol.hello) : nil\n"
+        "                    ok = PxcAutoStartProbe.verify(localIP: local, targetIP: target,\n"
+        "                                                  phoneType: phoneType, hello: hello)\n"
+        "                }\n"
+        "                if ok { lock.lock(); hit = true; lock.unlock() }\n"
+        "                group.leave()\n"
+        "            }\n"
+        "        }\n"
+        "        group.wait()\n"
+        "        return hit\n"
+        "    }\n"
+        "    @objc private func modeChanged() {\n        ensureInstrumentAutoStartTimer()",
+        "private static func verifyAnyInstrument",
+    ),
+    (
+        "ReceiverViewController.swift",
+        "        wifiPathMonitor.pathUpdateHandler = { [weak self] _ in\n"
+        "            DispatchQueue.main.async { self?.refreshNetworkAddresses() }\n"
+        "        }\n",
+        "        wifiPathMonitor.pathUpdateHandler = { [weak self] path in\n"
+        "            DispatchQueue.main.async {\n"
+        "                guard let self else { return }\n"
+        "                self.refreshNetworkAddresses()\n"
+        "                // 刚加入仪表 Wi-Fi（路径变为可用）就立刻探测，不必等下一个轮询。\n"
+        "                if path.status == .satisfied, self.instrumentAutoStartSwitch.isOn,\n"
+        "                   !self.running, !self.waitingForNetwork {\n"
+        "                    self.probeInstrumentAutoStart()\n"
+        "                }\n"
+        "            }\n"
+        "        }\n",
+        "path.status == .satisfied, self.instrumentAutoStartSwitch.isOn",
+    ),
+]
+
 SET_RECEIVING_NEW = '''        receiving = active
         if active {
             // 投屏启动（含「检测到仪表后自动启动」）时，BMS 开关若已开启就主动确保连接，
@@ -201,14 +300,14 @@ def main() -> int:
         if changed:
             path.write_text(text, encoding="utf-8")
             touched.append(path.name)
-    print(f"[1/3] GPU 渲染替换：{replaced} 处，涉及 {', '.join(touched) or '无'}")
+    print(f"[1/4] GPU 渲染替换：{replaced} 处，涉及 {', '.join(touched) or '无'}")
 
     canvas = APP / "InstrumentVideoCanvas.swift"
     if not canvas.exists():
         print(f"错误：找不到 {canvas}")
         return 1
     canvas.write_text(CANVAS_SWIFT, encoding="utf-8")
-    print("[2/3] 已替换 App/InstrumentVideoCanvas.swift（缓冲复用 + 落位缓存）")
+    print("[2/4] 已替换 App/InstrumentVideoCanvas.swift（缓冲复用 + 落位缓存）")
 
     # ---- 补丁二：投屏启动时自动确认 BMS 连接 ----
     client = APP / "ANTBMSClient.swift"
@@ -219,25 +318,45 @@ def main() -> int:
 
     client_text = client.read_text(encoding="utf-8")
     if "func ensureConnected()" in client_text:
-        print("[3/3] BMS 补丁：ANTBMSClient.swift 已包含 ensureConnected()，跳过")
+        print("[3/4] BMS 补丁：ANTBMSClient.swift 已包含 ensureConnected()，跳过")
     elif START_ANCHOR in client_text:
         client_text = client_text.replace(START_ANCHOR, START_ANCHOR + ENSURE_CONNECTED_METHOD, 1)
         client.write_text(client_text, encoding="utf-8")
-        print("[3/3] BMS 补丁：已在 ANTBMSClient.swift 插入 ensureConnected()")
+        print("[3/4] BMS 补丁：已在 ANTBMSClient.swift 插入 ensureConnected()")
     else:
         print("错误：ANTBMSClient.swift 未匹配到 start() 锚点（上游可能已改动）")
         return 1
 
     controller_text = controller.read_text(encoding="utf-8")
     if "bmsClient.ensureConnected()" in controller_text:
-        print("[3/3] BMS 补丁：ANTBMSController.swift 已包含自动连接逻辑，跳过")
+        print("[3/4] BMS 补丁：ANTBMSController.swift 已包含自动连接逻辑，跳过")
     elif SET_RECEIVING_ANCHOR in controller_text:
         controller_text = controller_text.replace(SET_RECEIVING_ANCHOR, SET_RECEIVING_NEW, 1)
         controller.write_text(controller_text, encoding="utf-8")
-        print("[3/3] BMS 补丁：setReceiving 已改为投屏启动时主动连接 BMS")
+        print("[3/4] BMS 补丁：setReceiving 已改为投屏启动时主动连接 BMS")
     else:
         print("错误：ANTBMSController.swift 未匹配到 setReceiving 锚点（上游可能已改动）")
         return 1
+
+    # ---- 补丁三：加速 1.0.9「检测到仪表自动投屏」的触发 ----
+    view = APP / "ReceiverViewController.swift"
+    if not view.exists():
+        print("错误：找不到 ReceiverViewController.swift")
+        return 1
+    view_text = view.read_text(encoding="utf-8")
+    applied = skipped = 0
+    for filename, old, new, marker in AUTOSTART_FIXES:
+        if marker in view_text:
+            skipped += 1
+            continue
+        if old not in view_text:
+            print(f"错误：{filename} 未匹配到自动启动加速补丁的锚点（上游可能已改动）")
+            return 1
+        view_text = view_text.replace(old, new, 1)
+        applied += 1
+    if applied:
+        view.write_text(view_text, encoding="utf-8")
+    print(f"[4/4] 自动启动加速补丁：应用 {applied} 处，跳过 {skipped} 处（已存在）")
 
     remaining = sum(path.read_text(encoding="utf-8").count(".useSoftwareRenderer") for path in APP.glob("*.swift"))
     print(f"校验：剩余 .useSoftwareRenderer 出现次数 = {remaining}（应为 0）")
