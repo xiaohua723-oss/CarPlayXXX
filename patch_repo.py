@@ -625,6 +625,68 @@ LINK_FIXES = [
         "                guard verified, generation == self.instrumentAutoStartGeneration,\n",
         "仪表未回探测应答，尝试直接启动",
     ),
+    # ---- 关键：AE4 MAX2+ 等走的是 Zeeho62Legacy（「原版协商」），拉模型修复必须也打在这里 ----
+    (
+        "Zeeho62Legacy.swift",
+        "                        var first = true\n"
+        "                        var nextFrame = ProcessInfo.processInfo.systemUptime\n"
+        "                        while active {\n"
+        "                            try connection.checkHealth()\n"
+        "                            let ready = queue.sync { latest != nil }\n"
+        "                            if !ready { Thread.sleep(forTimeInterval: 0.05); continue }\n"
+        "                            let remaining = nextFrame - ProcessInfo.processInfo.systemUptime\n"
+        "                            if remaining > 0 { Thread.sleep(forTimeInterval: min(remaining, 0.04)); continue }\n"
+        "                            try connection.waitForH264Request()\n"
+        "                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(ZeehoOutput.fps)\n",
+        "                        var first = true\n"
+        "                        var nextFrame = ProcessInfo.processInfo.systemUptime\n"
+        "                        var lastSent: Data?\n"
+        "                        while active {\n"
+        "                            try connection.checkHealth()\n"
+        "                            let ready = queue.sync { latest != nil }\n"
+        "                            if !ready { Thread.sleep(forTimeInterval: 0.05); continue }\n"
+        "                            // 拉模型：每个请求都必须立刻有回应；没到编码时间就重发上一帧，\n"
+        "                            // 否则请求积压会让仪表判定超时并关闭会话。\n"
+        "                            try connection.waitForH264Request()\n"
+        "                            let pullTime = ProcessInfo.processInfo.systemUptime\n"
+        "                            if let lastSent, nextFrame > pullTime {\n"
+        "                                try connection.sendH264(lastSent)\n"
+        "                                continue\n"
+        "                            }\n"
+        "                            nextFrame = pullTime + 1.0 / Double(ZeehoOutput.fps)\n",
+        "let pullTime = ProcessInfo.processInfo.systemUptime",
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        "                                try connection.sendH264(recovered.data)\n",
+        "                                lastSent = recovered.data\n"
+        "                                try connection.sendH264(recovered.data)\n",
+        "lastSent = recovered.data",
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        "                            try connection.sendH264(result.data)\n",
+        "                            lastSent = result.data\n"
+        "                            try connection.sendH264(result.data)\n",
+        "lastSent = result.data",
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        "                            onLog(\"极核输出失败：\\(error.localizedDescription)\")\n",
+        "                            let frames = sentPicture ? \"本会话已有画面送出\" : \"本会话未发出任何画面（仪表未请求）\"\n"
+        "                            onLog(\"极核输出失败：\\(error.localizedDescription)（\\(frames)）\")\n",
+        "本会话未发出任何画面（仪表未请求）",
+    ),
+    # ---- 冷启动竞态：setup 阶段 App 仍 inactive，自动重连定时器可能建不起来 ----
+    (
+        "ReceiverViewController.swift",
+        "    @objc private func becameActive() {\n        refreshNetworkAddresses()\n",
+        "    @objc private func becameActive() {\n"
+        "        // 冷启动时 setup 阶段 App 还是 inactive，轮询定时器可能没建起来；激活后补一次。\n"
+        "        ensureInstrumentAutoStartTimer()\n"
+        "        refreshNetworkAddresses()\n",
+        "冷启动时 setup 阶段 App 还是 inactive",
+    ),
     # 断开原因取证：失败时标注「本会话到底有没有发出画面」
     (
         "ZeehoOutput.swift",
