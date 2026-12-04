@@ -62,7 +62,14 @@ jobs:
           cd "$SRC_DIR"
           RESTORE="$GITHUB_WORKSPACE/restore_identity.py"
           [ -f "$RESTORE" ] || { echo "错误：仓库根目录缺少 restore_identity.py"; exit 1; }
-          python3 "$RESTORE" App/BundledIdentity
+          # 优先用仓库里的 identity.zip（二进制上传不会截断）；没有才回退到 Secret。
+          if [ -f "$GITHUB_WORKSPACE/identity.zip" ]; then
+            echo "使用仓库内的 identity.zip"
+            python3 "$RESTORE" App/BundledIdentity "$GITHUB_WORKSPACE/identity.zip"
+          else
+            echo "仓库内没有 identity.zip，改用 Secret IDENTITY_ZIP_B64"
+            python3 "$RESTORE" App/BundledIdentity
+          fi
           ls -l App/BundledIdentity
 
       # ---------- 应用 BMS 断流补丁 ----------
