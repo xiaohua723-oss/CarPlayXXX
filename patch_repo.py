@@ -330,7 +330,9 @@ LINK_FIXES = [
         "            guard let self else { return }\n"
         "            self.instrumentLinkFailureScheduled = false\n"
         "            guard self.running else { return }\n"
-        "            self.stop(suppressAutoStart: false)\n"
+        "            // 关键：保留后台保活音频。否则 App 进入后台会被挂起，\n"
+        "            // 重连定时器根本不会再触发，表现为「断了就再也不连」。\n"
+        "            self.stop(preservingBackgroundAudio: true, suppressAutoStart: false)\n"
         "            self.ensureInstrumentAutoStartTimer()\n"
         "        }\n"
         "    }\n"
@@ -349,26 +351,40 @@ LINK_FIXES = [
         "    }\n",
         "        handleInstrumentLinkFailure(message)\n",
     ),
-    # 计时器建立：后台也算有效上下文
+    # 计时器建立：后台也算有效上下文；布防时与实验开关同等有效
     (
         "ReceiverViewController.swift",
         "        guard instrumentAutoStartSwitch.isOn, UIApplication.shared.applicationState == .active else {\n",
-        "        guard instrumentAutoStartSwitch.isOn, isAutoStartContextActive else {\n",
-        "guard instrumentAutoStartSwitch.isOn, isAutoStartContextActive else",
+        "        guard instrumentAutoStartSwitch.isOn || autoReconnectArmed, isAutoStartContextActive else {\n",
+        "instrumentAutoStartSwitch.isOn || autoReconnectArmed, isAutoStartContextActive else",
     ),
-    # 探测前置条件
+    # 探测主条件首行：布防时与实验开关同等有效
+    (
+        "ReceiverViewController.swift",
+        "        guard instrumentAutoStartSwitch.isOn, !instrumentAutoStartProbing, !running, !waitingForNetwork,\n",
+        "        guard instrumentAutoStartSwitch.isOn || autoReconnectArmed, !instrumentAutoStartProbing, !running, !waitingForNetwork,\n",
+        "instrumentAutoStartSwitch.isOn || autoReconnectArmed, !instrumentAutoStartProbing",
+    ),
+    # 探测成功后的启动条件首行
+    (
+        "ReceiverViewController.swift",
+        "                      self.instrumentAutoStartSwitch.isOn, !self.running, !self.waitingForNetwork,\n",
+        "                      self.instrumentAutoStartSwitch.isOn || self.autoReconnectArmed, !self.running, !self.waitingForNetwork,\n",
+        "self.instrumentAutoStartSwitch.isOn || self.autoReconnectArmed, !self.running",
+    ),
+    # 探测前置条件：布防时不受「当前界面/弹窗」限制
     (
         "ReceiverViewController.swift",
         "              UIApplication.shared.applicationState == .active, presentedViewController == nil,\n",
-        "              isAutoStartContextActive, presentedViewController == nil,\n",
-        "isAutoStartContextActive, presentedViewController == nil,",
+        "              isAutoStartContextActive, presentedViewController == nil || autoReconnectArmed,\n",
+        "isAutoStartContextActive, presentedViewController == nil || autoReconnectArmed,",
     ),
     # 探测成功后的启动前置条件
     (
         "ReceiverViewController.swift",
         "                      UIApplication.shared.applicationState == .active, self.presentedViewController == nil,\n",
-        "                      self.isAutoStartContextActive, self.presentedViewController == nil,\n",
-        "self.isAutoStartContextActive, self.presentedViewController == nil,",
+        "                      self.isAutoStartContextActive, self.presentedViewController == nil || self.autoReconnectArmed,\n",
+        "self.presentedViewController == nil || self.autoReconnectArmed",
     ),
     # 进入后台时不要掐掉轮询（否则后台永远无法重连）
     (
@@ -378,11 +394,11 @@ LINK_FIXES = [
         "        instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil\n",
         "    @objc private func backgrounded() {\n"
         "        instrumentAutoStartGeneration = UUID()\n"
-        "        // 自动启动开着且保活音频在跑时保留轮询：后台也要能重连仪表。\n"
-        "        if !(instrumentAutoStartSwitch.isOn && keepAlive.isRunning) {\n"
+        "        // 自动启动开着（或处于布防）且保活音频在跑时保留轮询：后台也要能重连仪表。\n"
+        "        if !((instrumentAutoStartSwitch.isOn || autoReconnectArmed) && keepAlive.isRunning) {\n"
         "            instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil\n"
         "        }\n",
-        "if !(instrumentAutoStartSwitch.isOn && keepAlive.isRunning) {",
+        "(instrumentAutoStartSwitch.isOn || autoReconnectArmed) && keepAlive.isRunning",
     ),
     # BLE：关掉重复广播上报，减少与 2.4GHz 仪表 Wi-Fi 的射频争用
     (
@@ -425,6 +441,124 @@ LINK_FIXES = [
         "                            nextFrame = ProcessInfo.processInfo.systemUptime\n"
         "                                + 1.0 / Double(bmsOverlay != nil ? min(ZeehoOutput.fps, 20) : ZeehoOutput.fps)\n",
         "bmsOverlay != nil ? min(ZeehoOutput.fps, 20)",
+    ),
+    # ---- 自动重连机制：改为「布防」驱动，不依赖实验开关、不限制界面 ----
+    # 1) 新增布防状态
+    (
+        "ReceiverViewController.swift",
+        "    private var instrumentLinkFailureScheduled = false\n",
+        "    private var instrumentLinkFailureScheduled = false\n"
+        "    /// 布防：只要用户没有手动点过「停止」，一旦连上过仪表，任何断开都自动重连。\n"
+        "    private var autoReconnectArmed = false\n",
+        "private var autoReconnectArmed = false",
+    ),
+    # 2) 点「停止」即解除布防；开始投屏即布防
+    (
+        "ReceiverViewController.swift",
+        "    @objc private func toggleReceiver() {\n"
+        "        if running || waitingForNetwork { stop(); return }\n",
+        "    @objc private func toggleReceiver() {\n"
+        "        if running || waitingForNetwork {\n"
+        "            // 用户手动点了「停止」：解除自动重连，直到下次手动启动。\n"
+        "            autoReconnectArmed = false\n"
+        "            stop()\n"
+        "            return\n"
+        "        }\n"
+        "        // 开始投屏即进入布防：此后任何断开（前台/后台/任意界面）都自动重连。\n"
+        "        autoReconnectArmed = true\n",
+        "autoReconnectArmed = true",
+    ),
+    # 3) 失败检测不再要求实验开关
+    (
+        "ReceiverViewController.swift",
+        "        guard running, instrumentAutoStartSwitch.isOn, !restartingAutomatically, !instrumentLinkFailureScheduled else { return }\n",
+        "        guard running, instrumentAutoStartSwitch.isOn || autoReconnectArmed,\n"
+        "              !restartingAutomatically, !instrumentLinkFailureScheduled else { return }\n",
+        "instrumentAutoStartSwitch.isOn || autoReconnectArmed,\n",
+    ),
+    # 8) 布防状态下忽略「已抑制」标记（其它路径调用 stop() 会写入抑制）
+    (
+        "ReceiverViewController.swift",
+        "              let endpoint = instrumentAutoStartEndpoint(), endpoint.key != instrumentAutoStartSuppressed else { return }\n",
+        "              let endpoint = instrumentAutoStartEndpoint(),\n"
+        "              autoReconnectArmed || endpoint.key != instrumentAutoStartSuppressed else { return }\n",
+        "autoReconnectArmed || endpoint.key != instrumentAutoStartSuppressed",
+    ),
+    # ---- BMS：新增「叠加到投屏画面」开关（可整体关闭叠加，用于对照实验与降载）----
+    (
+        "ANTBMSController.swift",
+        "    private let bmsEnabledSwitch = UISwitch()\n",
+        "    private let bmsEnabledSwitch = UISwitch()\n"
+        "    /// 是否把 BMS 卡片叠加到投屏画面；关闭后只在本机显示，不触发兼容转码。\n"
+        "    private let bmsOverlaySwitch = UISwitch()\n",
+        "private let bmsOverlaySwitch",
+    ),
+    (
+        "ANTBMSController.swift",
+        "        bmsEnabledSwitch.addTarget(self, action: #selector(bmsSettingsChanged), for: .valueChanged)\n",
+        "        bmsEnabledSwitch.addTarget(self, action: #selector(bmsSettingsChanged), for: .valueChanged)\n"
+        "        // 默认开启；关闭后不再把卡片叠进视频流，从而避开「解码+合成+重编码」这条路径。\n"
+        "        if UserDefaults.standard.object(forKey: \"bmsOverlayEnabled\") == nil {\n"
+        "            UserDefaults.standard.set(true, forKey: \"bmsOverlayEnabled\")\n"
+        "        }\n"
+        "        bmsOverlaySwitch.isOn = UserDefaults.standard.bool(forKey: \"bmsOverlayEnabled\")\n"
+        "        bmsOverlaySwitch.addTarget(self, action: #selector(bmsOverlayChanged), for: .valueChanged)\n",
+        "bmsOverlaySwitch.addTarget",
+    ),
+    (
+        "ANTBMSController.swift",
+        "    @objc private func bmsCardSizeChanged() {\n",
+        "    @objc private func bmsOverlayChanged() {\n"
+        "        UserDefaults.standard.set(bmsOverlaySwitch.isOn, forKey: \"bmsOverlayEnabled\")\n"
+        "        refreshBMS()\n"
+        "        reloadVisibleSettings()\n"
+        "    }\n"
+        "    @objc private func bmsCardSizeChanged() {\n",
+        "@objc private func bmsOverlayChanged()",
+    ),
+    (
+        "ANTBMSController.swift",
+        "        bmsOverlay.update(enabled: bmsEnabledSwitch.isOn, reading: reading, status: bmsClient.status,\n",
+        "        bmsOverlay.update(enabled: bmsEnabledSwitch.isOn && bmsOverlaySwitch.isOn, reading: reading, status: bmsClient.status,\n",
+        "enabled: bmsEnabledSwitch.isOn && bmsOverlaySwitch.isOn",
+    ),
+    (
+        "ANTBMSController.swift",
+        "                .control(\"读取并显示 BMS\", self.bmsEnabledSwitch),\n",
+        "                .control(\"读取并显示 BMS\", self.bmsEnabledSwitch),\n"
+        "                .control(\"叠加到投屏画面\", self.bmsOverlaySwitch),\n",
+        "\"叠加到投屏画面\"",
+    ),
+    # 仪表是「拉一帧、等一帧」模型：放宽拉帧等待，避免仪表短暂停顿就被判断开
+    (
+        "TailingConnection.swift",
+        "            request = try TailingProtocol.readAuxiliary { try socket.readExactly($0, timeout: 5) }\n",
+        "            // 仪表暂停重绘、缓冲或无线抖动时可能几秒不来拉帧；原来是 5 秒就判失败并\n"
+        "            // 拆掉整个投屏。放宽到 20 秒，只把真正的断链判为失败。\n"
+        "            request = try TailingProtocol.readAuxiliary { try socket.readExactly($0, timeout: 20) }\n",
+        "readExactly($0, timeout: 20)",
+    ),
+    # 拉帧变慢时留痕，便于判断是否被编码/无线拖慢
+    (
+        "TailingConnection.swift",
+        "        let pullWait = ProcessInfo.processInfo.systemUptime - pullStarted\n",
+        "        let pullWait = ProcessInfo.processInfo.systemUptime - pullStarted\n"
+        "        if pullWait > 2.5 {\n"
+        "            log(String(format: \"仪表拉帧间隔 %.1f 秒（超时上限 20 秒）\", pullWait))\n"
+        "        }\n",
+        "仪表拉帧间隔",
+    ),
+    # 断开原因取证：失败时标注「本会话到底有没有发出画面」
+    (
+        "ZeehoOutput.swift",
+        "                } catch {\n"
+        "                    if active {\n"
+        "                        onLog(CWL(\"极核输出失败：{1}\", [String(describing: error.localizedDescription)]))\n",
+        "                } catch {\n"
+        "                    if active {\n"
+        "                        let frames = sentPicture ? CWL(\"本会话已有画面送出\") : CWL(\"本会话未发出任何画面（仪表未请求）\")\n"
+        "                        onLog(CWL(\"极核输出失败：{1}（{2}）\", [String(describing: error.localizedDescription), frames]))\n",
+        "本会话未发出任何画面（仪表未请求）",
     ),
 ]
 
