@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
-从环境变量 IDENTITY_ZIP_B64 还原 MFi 凭证到指定目录。
+把 MFi 凭证还原到指定目录。
 
-用法：
+两种来源（优先用文件，避免长 base64 粘贴被截断）：
+    python3 restore_identity.py App/BundledIdentity identity.zip
     IDENTITY_ZIP_B64=xxxx python3 restore_identity.py App/BundledIdentity
-
-特性：容忍被折行/带空白的粘贴；解码失败时给出可读提示；只释放三个白名单文件。
 """
 import base64
 import io
@@ -16,26 +15,52 @@ import zipfile
 WANTED = ("certificate.p7b", "leaf.cer", "private.x963")
 
 
-def main() -> int:
-    dest = sys.argv[1] if len(sys.argv) > 1 else "App/BundledIdentity"
+def load_zip_bytes(source_path: str | None) -> bytes:
+    if source_path:
+        if not os.path.isfile(source_path):
+            print(f"错误：找不到 {source_path}")
+            raise SystemExit(1)
+        data = open(source_path, "rb").read()
+        print(f"从文件读取：{source_path}（{len(data)} 字节）")
+        return data
+
     raw = os.environ.get("IDENTITY_ZIP_B64", "")
+    stripped = "".join(raw.split())
 
-    s = "".join(raw.split())
-    if not s:
-        print("错误：未配置 Secret IDENTITY_ZIP_B64")
-        return 1
-    s += "=" * ((-len(s)) % 4)
+    if not stripped:
+        print("错误：既没有 identity.zip 文件，也没有配置 Secret IDENTITY_ZIP_B64")
+        raise SystemExit(1)
 
+    non_ascii = [c for c in raw if ord(c) > 127]
+    if non_ascii:
+        print(f"错误：Secret 里有 {len(non_ascii)} 个非 ASCII 字符（例如「{non_ascii[0]}」）。")
+        print("      这说明粘贴进去的不是 base64 字符串。")
+        print("      建议直接把 identity.zip 上传到仓库根目录，免去粘贴。")
+        raise SystemExit(1)
+
+    if len(stripped) < 1000:
+        print(f"错误：Secret 只有 {len(stripped)} 个字符，正常应约 1740 —— 内容被截断了。")
+        print("      建议直接把 identity.zip 上传到仓库根目录，免去粘贴。")
+        raise SystemExit(1)
+
+    stripped += "=" * ((-len(stripped)) % 4)
     try:
-        data = base64.b64decode(s, validate=True)
+        data = base64.b64decode(stripped, validate=True)
     except Exception as error:                                    # noqa: BLE001
         print(f"错误：IDENTITY_ZIP_B64 解码失败：{error}")
-        print(f"      原始长度 {len(raw)}，去空白后 {len(s)}（正常约 1740 字符）")
-        print("      说明 Secret 内容被截断，请重新生成并一次性粘贴整行。")
-        return 1
+        raise SystemExit(1)
+    print(f"从 Secret 解码：{len(data)} 字节")
+    return data
+
+
+def main() -> int:
+    dest = sys.argv[1] if len(sys.argv) > 1 else "App/BundledIdentity"
+    source = sys.argv[2] if len(sys.argv) > 2 else None
+
+    data = load_zip_bytes(source)
 
     if len(data) < 200 or data[:2] != b"PK":
-        print(f"错误：解出的内容不是有效 zip（{len(data)} 字节），请重新生成 Secret。")
+        print(f"错误：内容不是有效 zip（{len(data)} 字节）")
         return 1
 
     os.makedirs(dest, exist_ok=True)
@@ -46,15 +71,15 @@ def main() -> int:
         return 1
 
     with archive:
-        names = [name for name in archive.namelist() if not name.endswith("/")]
+        names = [n for n in archive.namelist() if not n.endswith("/")]
         print(f"zip 内文件：{names}")
         for name in names:
             base = os.path.basename(name)
             if base in WANTED:
-                with archive.open(name) as source, open(os.path.join(dest, base), "wb") as target:
-                    target.write(source.read())
+                with archive.open(name) as src, open(os.path.join(dest, base), "wb") as out:
+                    out.write(src.read())
 
-    missing = [name for name in WANTED if not os.path.isfile(os.path.join(dest, name))]
+    missing = [n for n in WANTED if not os.path.isfile(os.path.join(dest, n))]
     if missing:
         print(f"错误：zip 里缺少 {missing}")
         return 1
