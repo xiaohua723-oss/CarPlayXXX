@@ -46,6 +46,9 @@ final class InstrumentVideoCanvas {
     private var cachedOverlayExtent: CGSize = .zero
     private var cachedOverlayBounds: CGRect = .zero
 
+    /// 当前是否要合成 BMS 卡片（输出层据此降载）。
+    var hasBMSOverlay: Bool { bmsOverlay != nil }
+
     func setBMSOverlay(_ image: CGImage?, configuration: ANTBMSCardConfiguration) {
         bmsOverlay = image.map { CIImage(cgImage: $0) }
         bmsConfiguration = configuration
@@ -282,6 +285,149 @@ AUTOSTART_FIXES = [
     ),
 ]
 
+# ---- 补丁五：链路失败后自动重连（前后台）+ BMS 射频争用抑制 ----
+LINK_FIXES = [
+    # 停止时区分「手动停止」与「链路失败后的停止」
+    (
+        "ReceiverViewController.swift",
+        "    private func stop(keepVehicleNavigation: Bool = false, preservingBackgroundAudio: Bool = false) {\n"
+        "        if !keepVehicleNavigation { stopVehicleProjection() }\n"
+        "        instrumentAutoStartGeneration = UUID()\n"
+        "        instrumentAutoStartSuppressed = instrumentAutoStartEndpoint()?.key\n",
+        "    private func stop(keepVehicleNavigation: Bool = false, preservingBackgroundAudio: Bool = false,\n"
+        "                      suppressAutoStart: Bool = true) {\n"
+        "        if !keepVehicleNavigation { stopVehicleProjection() }\n"
+        "        instrumentAutoStartGeneration = UUID()\n"
+        "        // 只有手动停止才抑制自动启动；链路失败导致的停止要放开抑制，交给重连循环。\n"
+        "        instrumentAutoStartSuppressed = suppressAutoStart ? instrumentAutoStartEndpoint()?.key : nil\n",
+        "suppressAutoStart: Bool = true",
+    ),
+    # 失败重连状态位
+    (
+        "ReceiverViewController.swift",
+        "    private var instrumentAutoStartSuppressed: String?\n",
+        "    private var instrumentAutoStartSuppressed: String?\n"
+        "    private var instrumentLinkFailureScheduled = false\n",
+        "instrumentLinkFailureScheduled = false",
+    ),
+    # 后台判定 + 失败处理
+    (
+        "ReceiverViewController.swift",
+        "    @objc private func instrumentAutoStartChanged(_ sender: UISwitch) {",
+        "    /// 前台可探测；后台时只要保活音频在跑（进程仍活着）也探测，实现后台自动重连。\n"
+        "    private var isAutoStartContextActive: Bool {\n"
+        "        UIApplication.shared.applicationState == .active || keepAlive.isRunning\n"
+        "    }\n"
+        "    /// 仪表/接收链路失败或断开：结束本次投屏并立刻交给自动重连循环。\n"
+        "    private func handleInstrumentLinkFailure(_ message: String) {\n"
+        "        guard running, instrumentAutoStartSwitch.isOn, !restartingAutomatically, !instrumentLinkFailureScheduled else { return }\n"
+        "        let markers = [CWL(\"连接失败\"), CWL(\"会话已关闭\"), CWL(\"TCP失败\"), CWL(\"输出失败\"),\n"
+        "                       CWL(\"仪表没有画面\"), CWL(\"连接超时\"), CWL(\"发送失败\")]\n"
+        "        guard markers.contains(where: { message.contains($0) }) else { return }\n"
+        "        instrumentLinkFailureScheduled = true\n"
+        "        NSLog(\"[CarWithin] 仪表链路中断，准备自动重连：%@\", message)\n"
+        "        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in\n"
+        "            guard let self else { return }\n"
+        "            self.instrumentLinkFailureScheduled = false\n"
+        "            guard self.running else { return }\n"
+        "            self.stop(suppressAutoStart: false)\n"
+        "            self.ensureInstrumentAutoStartTimer()\n"
+        "        }\n"
+        "    }\n"
+        "    @objc private func instrumentAutoStartChanged(_ sender: UISwitch) {",
+        "private var isAutoStartContextActive: Bool",
+    ),
+    # 所有日志统一出口挂钩：任何后端（极核/九号/台铃/摩托…）的失败都能触发重连
+    (
+        "ReceiverViewController.swift",
+        "        LocalDiagnosticLog.append(\"\\(timestamp)  \\(message)\")\n"
+        "        NSLog(\"[CarWithin] %@\", message)\n"
+        "    }\n",
+        "        LocalDiagnosticLog.append(\"\\(timestamp)  \\(message)\")\n"
+        "        NSLog(\"[CarWithin] %@\", message)\n"
+        "        handleInstrumentLinkFailure(message)\n"
+        "    }\n",
+        "        handleInstrumentLinkFailure(message)\n",
+    ),
+    # 计时器建立：后台也算有效上下文
+    (
+        "ReceiverViewController.swift",
+        "        guard instrumentAutoStartSwitch.isOn, UIApplication.shared.applicationState == .active else {\n",
+        "        guard instrumentAutoStartSwitch.isOn, isAutoStartContextActive else {\n",
+        "guard instrumentAutoStartSwitch.isOn, isAutoStartContextActive else",
+    ),
+    # 探测前置条件
+    (
+        "ReceiverViewController.swift",
+        "              UIApplication.shared.applicationState == .active, presentedViewController == nil,\n",
+        "              isAutoStartContextActive, presentedViewController == nil,\n",
+        "isAutoStartContextActive, presentedViewController == nil,",
+    ),
+    # 探测成功后的启动前置条件
+    (
+        "ReceiverViewController.swift",
+        "                      UIApplication.shared.applicationState == .active, self.presentedViewController == nil,\n",
+        "                      self.isAutoStartContextActive, self.presentedViewController == nil,\n",
+        "self.isAutoStartContextActive, self.presentedViewController == nil,",
+    ),
+    # 进入后台时不要掐掉轮询（否则后台永远无法重连）
+    (
+        "ReceiverViewController.swift",
+        "    @objc private func backgrounded() {\n"
+        "        instrumentAutoStartGeneration = UUID()\n"
+        "        instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil\n",
+        "    @objc private func backgrounded() {\n"
+        "        instrumentAutoStartGeneration = UUID()\n"
+        "        // 自动启动开着且保活音频在跑时保留轮询：后台也要能重连仪表。\n"
+        "        if !(instrumentAutoStartSwitch.isOn && keepAlive.isRunning) {\n"
+        "            instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil\n"
+        "        }\n",
+        "if !(instrumentAutoStartSwitch.isOn && keepAlive.isRunning) {",
+    ),
+    # BLE：关掉重复广播上报，减少与 2.4GHz 仪表 Wi-Fi 的射频争用
+    (
+        "ANTBMSClient.swift",
+        "        central.scanForPeripherals(withServices:UIApplication.shared.applicationState == .active || selectedFamily == .xiaoha ? nil:services,\n"
+        "            options:[CBCentralManagerScanOptionAllowDuplicatesKey:true])\n",
+        "        // 原来 AllowDuplicates=true 会让每台设备的每条广播都回调；2.4GHz 射频与仪表 Wi-Fi\n"
+        "        // 抢道时会造成投屏周期性卡顿甚至仪表端 TCP 断开。改为只在上报一次。\n"
+        "        central.scanForPeripherals(withServices:UIApplication.shared.applicationState == .active || selectedFamily == .xiaoha ? nil:services,\n"
+        "            options:[CBCentralManagerScanOptionAllowDuplicatesKey:false])\n",
+        "CBCentralManagerScanOptionAllowDuplicatesKey:false",
+    ),
+    # 连上后立刻停止扫描
+    (
+        "ANTBMSClient.swift",
+        "    func centralManager(_ central:CBCentralManager,didConnect item:CBPeripheral) {\n"
+        "        guard enabled,item === peripheral else{return}\n"
+        "        connectedAt=ProcessInfo.processInfo.systemUptime\n",
+        "    func centralManager(_ central:CBCentralManager,didConnect item:CBPeripheral) {\n"
+        "        guard enabled,item === peripheral else{return}\n"
+        "        central.stopScan();scanTimeout?.cancel();scanTimeout=nil\n"
+        "        connectedAt=ProcessInfo.processInfo.systemUptime\n",
+        "central.stopScan();scanTimeout?.cancel();scanTimeout=nil",
+    ),
+    # 极核输出：有 BMS 卡片时降载到 20FPS，给编码器留余量
+    (
+        "ZeehoOutput.swift",
+        "                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(frameRate.rawValue)\n",
+        "                            // BMS 卡片开启后要多做解码+合成+重编码：降载到 20 FPS，\n"
+        "                            // 给编码器留余量，避免跟不上导致仪表端超时断链。\n"
+        "                            nextFrame = ProcessInfo.processInfo.systemUptime\n"
+        "                                + 1.0 / Double(canvas.hasBMSOverlay ? min(frameRate.rawValue, 20) : frameRate.rawValue)\n",
+        "canvas.hasBMSOverlay ? min(frameRate.rawValue, 20)",
+    ),
+    # 极核 6.2 寸旧栈同样降载
+    (
+        "Zeeho62Legacy.swift",
+        "                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(ZeehoOutput.fps)\n",
+        "                            // 有 BMS 卡片时降载到 20 FPS，给编码器留余量。\n"
+        "                            nextFrame = ProcessInfo.processInfo.systemUptime\n"
+        "                                + 1.0 / Double(bmsOverlay != nil ? min(ZeehoOutput.fps, 20) : ZeehoOutput.fps)\n",
+        "bmsOverlay != nil ? min(ZeehoOutput.fps, 20)",
+    ),
+]
+
 SET_RECEIVING_NEW = '''        receiving = active
         if active {
             // 投屏启动（含「检测到仪表后自动启动」）时，BMS 开关若已开启就主动确保连接，
@@ -359,7 +505,7 @@ def main() -> int:
     # ---- 补丁三/四：源码文本修复（自动投屏加速 + Xcode 26 类型检查超时）----
     texts: dict[str, str] = {}
     applied = skipped = 0
-    for filename, old, new, marker in AUTOSTART_FIXES:
+    for filename, old, new, marker in AUTOSTART_FIXES + LINK_FIXES:
         path = APP / filename
         if not path.exists():
             print(f"错误：找不到 {filename}")
@@ -377,7 +523,7 @@ def main() -> int:
         applied += 1
     for filename, text in texts.items():
         (APP / filename).write_text(text, encoding="utf-8")
-    print(f"[4/5] 源码文本补丁（自动投屏加速 + 类型检查拆分）：应用 {applied} 处，跳过 {skipped} 处")
+    print(f"[4/5] 源码文本补丁（自动投屏 + 类型检查 + 重连/BMS）：应用 {applied} 处，跳过 {skipped} 处")
 
     remaining = sum(path.read_text(encoding="utf-8").count(".useSoftwareRenderer") for path in APP.glob("*.swift"))
     print(f"校验：剩余 .useSoftwareRenderer 出现次数 = {remaining}（应为 0）")
