@@ -262,6 +262,24 @@ AUTOSTART_FIXES = [
         "        }\n",
         "path.status == .satisfied, self.instrumentAutoStartSwitch.isOn",
     ),
+    # Xcode 26 的 Swift 类型检查器对下面这个复合表达式会超时（上游 1.0.9 自身的问题），
+    # 按编译器建议拆成显式子表达式。
+    (
+        "NinebotVehicleKeyStore.swift",
+        "        guard let data = result as? Data,\n"
+        "              let record = try? JSONDecoder().decode(Record.self, from: data),\n"
+        "              [record.confirmedKey, record.pendingKey].allSatisfy({ $0 == nil || $0!.count == 32 || $0!.count == 16 })\n"
+        "        else { throw Failure.invalidRecord }\n",
+        "        guard let data = result as? Data,\n"
+        "              let record = try? JSONDecoder().decode(Record.self, from: data)\n"
+        "        else { throw Failure.invalidRecord }\n"
+        "        // PATCH：原表达式在 Xcode 26 的 Swift 类型检查器下会超时，拆成显式子表达式。\n"
+        "        let keys: [Data?] = [record.confirmedKey, record.pendingKey]\n"
+        "        for key in keys {\n"
+        "            if let key, key.count != 32, key.count != 16 { throw Failure.invalidRecord }\n"
+        "        }\n",
+        "// PATCH：原表达式在 Xcode 26",
+    ),
 ]
 
 SET_RECEIVING_NEW = '''        receiving = active
@@ -300,14 +318,14 @@ def main() -> int:
         if changed:
             path.write_text(text, encoding="utf-8")
             touched.append(path.name)
-    print(f"[1/4] GPU 渲染替换：{replaced} 处，涉及 {', '.join(touched) or '无'}")
+    print(f"[1/5] GPU 渲染替换：{replaced} 处，涉及 {', '.join(touched) or '无'}")
 
     canvas = APP / "InstrumentVideoCanvas.swift"
     if not canvas.exists():
         print(f"错误：找不到 {canvas}")
         return 1
     canvas.write_text(CANVAS_SWIFT, encoding="utf-8")
-    print("[2/4] 已替换 App/InstrumentVideoCanvas.swift（缓冲复用 + 落位缓存）")
+    print("[2/5] 已替换 App/InstrumentVideoCanvas.swift（缓冲复用 + 落位缓存）")
 
     # ---- 补丁二：投屏启动时自动确认 BMS 连接 ----
     client = APP / "ANTBMSClient.swift"
@@ -318,45 +336,48 @@ def main() -> int:
 
     client_text = client.read_text(encoding="utf-8")
     if "func ensureConnected()" in client_text:
-        print("[3/4] BMS 补丁：ANTBMSClient.swift 已包含 ensureConnected()，跳过")
+        print("[3/5] BMS 补丁：ANTBMSClient.swift 已包含 ensureConnected()，跳过")
     elif START_ANCHOR in client_text:
         client_text = client_text.replace(START_ANCHOR, START_ANCHOR + ENSURE_CONNECTED_METHOD, 1)
         client.write_text(client_text, encoding="utf-8")
-        print("[3/4] BMS 补丁：已在 ANTBMSClient.swift 插入 ensureConnected()")
+        print("[3/5] BMS 补丁：已在 ANTBMSClient.swift 插入 ensureConnected()")
     else:
         print("错误：ANTBMSClient.swift 未匹配到 start() 锚点（上游可能已改动）")
         return 1
 
     controller_text = controller.read_text(encoding="utf-8")
     if "bmsClient.ensureConnected()" in controller_text:
-        print("[3/4] BMS 补丁：ANTBMSController.swift 已包含自动连接逻辑，跳过")
+        print("[3/5] BMS 补丁：ANTBMSController.swift 已包含自动连接逻辑，跳过")
     elif SET_RECEIVING_ANCHOR in controller_text:
         controller_text = controller_text.replace(SET_RECEIVING_ANCHOR, SET_RECEIVING_NEW, 1)
         controller.write_text(controller_text, encoding="utf-8")
-        print("[3/4] BMS 补丁：setReceiving 已改为投屏启动时主动连接 BMS")
+        print("[3/5] BMS 补丁：setReceiving 已改为投屏启动时主动连接 BMS")
     else:
         print("错误：ANTBMSController.swift 未匹配到 setReceiving 锚点（上游可能已改动）")
         return 1
 
-    # ---- 补丁三：加速 1.0.9「检测到仪表自动投屏」的触发 ----
-    view = APP / "ReceiverViewController.swift"
-    if not view.exists():
-        print("错误：找不到 ReceiverViewController.swift")
-        return 1
-    view_text = view.read_text(encoding="utf-8")
+    # ---- 补丁三/四：源码文本修复（自动投屏加速 + Xcode 26 类型检查超时）----
+    texts: dict[str, str] = {}
     applied = skipped = 0
     for filename, old, new, marker in AUTOSTART_FIXES:
-        if marker in view_text:
+        path = APP / filename
+        if not path.exists():
+            print(f"错误：找不到 {filename}")
+            return 1
+        if filename not in texts:
+            texts[filename] = path.read_text(encoding="utf-8")
+        text = texts[filename]
+        if marker in text:
             skipped += 1
             continue
-        if old not in view_text:
-            print(f"错误：{filename} 未匹配到自动启动加速补丁的锚点（上游可能已改动）")
+        if old not in text:
+            print(f"错误：{filename} 未匹配到补丁锚点（上游可能已改动）")
             return 1
-        view_text = view_text.replace(old, new, 1)
+        texts[filename] = text.replace(old, new, 1)
         applied += 1
-    if applied:
-        view.write_text(view_text, encoding="utf-8")
-    print(f"[4/4] 自动启动加速补丁：应用 {applied} 处，跳过 {skipped} 处（已存在）")
+    for filename, text in texts.items():
+        (APP / filename).write_text(text, encoding="utf-8")
+    print(f"[4/5] 源码文本补丁（自动投屏加速 + 类型检查拆分）：应用 {applied} 处，跳过 {skipped} 处")
 
     remaining = sum(path.read_text(encoding="utf-8").count(".useSoftwareRenderer") for path in APP.glob("*.swift"))
     print(f"校验：剩余 .useSoftwareRenderer 出现次数 = {remaining}（应为 0）")
