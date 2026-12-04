@@ -423,25 +423,6 @@ LINK_FIXES = [
         "        connectedAt=ProcessInfo.processInfo.systemUptime\n",
         "central.stopScan();scanTimeout?.cancel();scanTimeout=nil",
     ),
-    # 极核输出：有 BMS 卡片时降载到 20FPS，给编码器留余量
-    (
-        "ZeehoOutput.swift",
-        "                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(frameRate.rawValue)\n",
-        "                            // BMS 卡片开启后要多做解码+合成+重编码：降载到 20 FPS，\n"
-        "                            // 给编码器留余量，避免跟不上导致仪表端超时断链。\n"
-        "                            nextFrame = ProcessInfo.processInfo.systemUptime\n"
-        "                                + 1.0 / Double(canvas.hasBMSOverlay ? min(frameRate.rawValue, 20) : frameRate.rawValue)\n",
-        "canvas.hasBMSOverlay ? min(frameRate.rawValue, 20)",
-    ),
-    # 极核 6.2 寸旧栈同样降载
-    (
-        "Zeeho62Legacy.swift",
-        "                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(ZeehoOutput.fps)\n",
-        "                            // 有 BMS 卡片时降载到 20 FPS，给编码器留余量。\n"
-        "                            nextFrame = ProcessInfo.processInfo.systemUptime\n"
-        "                                + 1.0 / Double(bmsOverlay != nil ? min(ZeehoOutput.fps, 20) : ZeehoOutput.fps)\n",
-        "bmsOverlay != nil ? min(ZeehoOutput.fps, 20)",
-    ),
     # ---- 自动重连机制：改为「布防」驱动，不依赖实验开关、不限制界面 ----
     # 1) 新增布防状态
     (
@@ -547,6 +528,102 @@ LINK_FIXES = [
         "            log(String(format: \"仪表拉帧间隔 %.1f 秒（超时上限 20 秒）\", pullWait))\n"
         "        }\n",
         "仪表拉帧间隔",
+    ),
+    # ---- 转码路径：拉模型下保证每个请求都立刻有回应（防止仪表积压请求后判超时）----
+    (
+        "ZeehoOutput.swift",
+        "                        var first = true\n"
+        "                        var nextFrame = ProcessInfo.processInfo.systemUptime\n",
+        "                        var first = true\n"
+        "                        var nextFrame = ProcessInfo.processInfo.systemUptime\n"
+        "                        var lastSent: Data?\n",
+        "var lastSent: Data?",
+    ),
+    (
+        "ZeehoOutput.swift",
+        "                            let remaining = nextFrame - ProcessInfo.processInfo.systemUptime\n"
+        "                            if remaining > 0 { Thread.sleep(forTimeInterval: min(remaining, 0.04)); continue }\n"
+        "                            try connection.waitForH264Request()\n",
+        "                            // 仪表是「拉一帧、等一帧」模型：每个请求都必须立刻有回应。\n"
+        "                            // 先读请求；若还没到本帧编码时间，就重发上一帧（解码器可安全重复解同一帧），\n"
+        "                            // 这样编码变慢也不会让仪表积压请求、进而判定超时断开。\n"
+        "                            try connection.waitForH264Request()\n"
+        "                            let pullTime = ProcessInfo.processInfo.systemUptime\n"
+        "                            if let lastSent {\n"
+        "                                let remaining = nextFrame - pullTime\n"
+        "                                if remaining > 0 {\n"
+        "                                    try connection.sendH264(lastSent)\n"
+        "                                    continue\n"
+        "                                }\n"
+        "                            }\n",
+        "let pullTime = ProcessInfo.processInfo.systemUptime",
+    ),
+    (
+        "ZeehoOutput.swift",
+        "                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(frameRate.rawValue)\n",
+        "                            nextFrame = pullTime + 1.0 / Double(frameRate.rawValue)\n",
+        "nextFrame = pullTime + 1.0 / Double(frameRate.rawValue)",
+    ),
+    (
+        "ZeehoOutput.swift",
+        "                            try connection.sendH264(result.data)\n",
+        "                            lastSent = result.data\n"
+        "                            try connection.sendH264(result.data)\n",
+        "lastSent = result.data",
+    ),
+    (
+        "ZeehoOutput.swift",
+        "                                try connection.sendH264(recovered.data)\n",
+        "                                lastSent = recovered.data\n"
+        "                                try connection.sendH264(recovered.data)\n",
+        "lastSent = recovered.data",
+    ),
+    # ---- 布防状态持久化：App 重启后仍能继续自动重连 ----
+    (
+        "ReceiverViewController.swift",
+        "    private var autoReconnectArmed = false\n",
+        "    private var autoReconnectArmed = false {\n"
+        "        didSet { UserDefaults.standard.set(autoReconnectArmed, forKey: \"autoReconnectArmed\") }\n"
+        "    }\n"
+        "    /// 上一次「乐观启动」的时间：仪表不回探测应答时用来限频。\n"
+        "    private var lastOptimisticStartAt = 0.0\n",
+        "private var lastOptimisticStartAt = 0.0",
+    ),
+    (
+        "ReceiverViewController.swift",
+        "        let automaticStartEnabled = UserDefaults.standard.bool(forKey: \"experimentalInstrumentAutoStart\")\n"
+        "        for control in [instrumentAutoStartSwitch, connectionAutoStartSwitch] {\n"
+        "            control.isOn = automaticStartEnabled\n"
+        "            control.addTarget(self, action: #selector(instrumentAutoStartChanged(_:)), for: .valueChanged)\n"
+        "        }\n",
+        "        let automaticStartEnabled = UserDefaults.standard.bool(forKey: \"experimentalInstrumentAutoStart\")\n"
+        "        for control in [instrumentAutoStartSwitch, connectionAutoStartSwitch] {\n"
+        "            control.isOn = automaticStartEnabled\n"
+        "            control.addTarget(self, action: #selector(instrumentAutoStartChanged(_:)), for: .valueChanged)\n"
+        "        }\n"
+        "        // 恢复布防：App 重启后继续自动重连（手动停止会把它清掉）。\n"
+        "        autoReconnectArmed = UserDefaults.standard.bool(forKey: \"autoReconnectArmed\")\n"
+        "        if autoReconnectArmed { ensureInstrumentAutoStartTimer() }\n",
+        "autoReconnectArmed = UserDefaults.standard.bool(forKey:",
+    ),
+    # 探测失败时按限频做「乐观启动」（仪表挂着旧会话、不回探测应答时的兜底）
+    (
+        "ReceiverViewController.swift",
+        "                self.instrumentAutoStartProbing = false\n"
+        "                guard verified, generation == self.instrumentAutoStartGeneration,\n",
+        "                self.instrumentAutoStartProbing = false\n"
+        "                // 仪表可能还挂着上一个会话、不回探测应答；布防时每 20 秒做一次乐观启动，\n"
+        "                // 直接走正常启动流程试连，失败会由自动重连循环接管。\n"
+        "                if !verified, self.autoReconnectArmed, !self.running, !self.waitingForNetwork,\n"
+        "                   self.modeControl.selectedSegmentIndex == 1,\n"
+        "                   ProcessInfo.processInfo.systemUptime - self.lastOptimisticStartAt > 20 {\n"
+        "                    self.lastOptimisticStartAt = ProcessInfo.processInfo.systemUptime\n"
+        "                    self.log(\"自动重连：仪表未回探测应答，尝试直接启动\")\n"
+        "                    self.toggleReceiver()\n"
+        "                    return\n"
+        "                }\n"
+        "                guard verified, generation == self.instrumentAutoStartGeneration,\n",
+        "仪表未回探测应答，尝试直接启动",
     ),
     # 断开原因取证：失败时标注「本会话到底有没有发出画面」
     (
