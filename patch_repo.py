@@ -619,21 +619,7 @@ LINK_FIXES = [
         "                            // 不做帧率节流、也不重发旧帧（重发会让画面停在旧帧，表现为模糊/跳变/错乱）。\n"
         "                            try connection.waitForH264Request()\n"
         "                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(ZeehoOutput.fps)\n",
-        "拉模型：仪表拉一帧，就立刻编码并发送",
-    ),
-    (
-        "Zeeho62Legacy.swift",
-        "                                try connection.sendH264(recovered.data)\n",
-        "                                sentPicture = true\n"
-        "                                try connection.sendH264(recovered.data)\n",
-        "                                sentPicture = true\n                                try connection.sendH264(recovered.data)",
-    ),
-    (
-        "Zeeho62Legacy.swift",
-        "                            try connection.sendH264(result.data)\n",
-        "                            sentPicture = true\n"
-        "                            try connection.sendH264(result.data)\n",
-        "                            sentPicture = true\n                            try connection.sendH264(result.data)",
+        "拉模型",
     ),
     (
         "Zeeho62Legacy.swift",
@@ -841,6 +827,52 @@ LINK_FIXES = [
         '            func close() {\n                lock.withLock { acceptingFrames = false }\n                connection.close()\n                decoder?.invalidate()\n                decoder = nil\n                encoder?.invalidate()\n                encoder = nil\n                latest = nil\n            }\n',
         '            func close() {\n                lock.withLock { acceptingFrames = false }\n                connection.close()\n                decoder?.invalidate()\n                decoder = nil\n                encoder?.invalidate()\n                encoder = nil\n                latest = nil\n                // PATCH：会话结束后立即释放复用缓冲，避免常驻占用。\n                reusableFrame = nil\n                reusableFrameWidth = 0\n                reusableFrameHeight = 0\n            }\n',
         "会话结束后立即释放复用缓冲",
+    ),
+    # ---- 投屏卡顿/延迟：去掉「每次拉帧都重复编码同一帧」，并恢复硬件编码 ----
+    # 旧补丁删掉了 25FPS 节流后，仪表每拉一次就编码一次；拉帧比 CarPlay 出帧快时
+    # 大量重复编码同一画面，CPU 被占满 -> 卡顿/导航延迟。改为只有新解码帧才编码，
+    # 静止画面用强制关键帧兜底（不重发 P 帧，避免参考帧漂移）。
+    (
+        "Zeeho62Legacy.swift",
+        'import CoreImage\nimport Foundation\nimport VideoToolbox\n',
+        'import CoreImage\nimport Foundation\nimport UIKit\nimport VideoToolbox\n',
+        'import UIKit',
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        '            private var latest: CVPixelBuffer?\n',
+        '            private var latest: CVPixelBuffer?\n            /// 解码帧代际：只有出现新画面才重新编码，避免仪表拉帧比 CarPlay 出帧快时反复编码同一帧。\n            private var latestGeneration: UInt64 = 0\n            private var lastSentGeneration: UInt64 = 0\n            private var lastStatsAt = 0.0\n            private var sentFrameCount = 0\n            private var encodedFrameCount = 0\n            private var statsPullCount = 0\n            private var statsPullWait = 0.0\n            private var statsFrameWait = 0.0\n            private var statsEncode = 0.0\n            /// 上一次尝试从软件编码切回硬件编码的时间。\n            private var lastHardwareProbeAt = 0.0\n',
+        'latestGeneration',
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        '                    if let image { latest = image; fresh = true }\n',
+        '                    if let image { latest = image; fresh = true; latestGeneration &+= 1 }\n',
+        'latestGeneration &+= 1',
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        '                        var first = true\n                        var nextFrame = ProcessInfo.processInfo.systemUptime\n                        var lastNoFrameLog = 0.0\n                        while active {\n                            try connection.checkHealth()\n                            let ready = queue.sync { latest != nil }\n                            if !ready {\n                                // 长时间没有可编码画面时说明为什么：仪表会因此收不到帧而断开。\n                                let now = ProcessInfo.processInfo.systemUptime\n                                if now - lastNoFrameLog >= 5 {\n                                    lastNoFrameLog = now\n                                    onLog("极核等待画面：解码器尚未产出图像（未收到可解码的 IDR/参数集）")\n                                }\n                                Thread.sleep(forTimeInterval: 0.05); continue\n                            }\n                            // 拉模型：仪表拉一帧，就立刻编码并发送「最新」帧；\n                            // 不做帧率节流、也不重发旧帧（重发会让画面停在旧帧，表现为模糊/跳变/错乱）。\n                            try connection.waitForH264Request()\n                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(ZeehoOutput.fps)\n                            guard active else { break }\n                            let result = queue.sync { () -> H264EncodedFrame? in\n                                guard active, let image = latest else { return nil }\n                                return encode(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: first)\n                            }\n                            guard let result else {\n                                // Preserve the pending pull request until an encodable frame is available.\n                                var recovered: H264EncodedFrame?\n                                for _ in 0..<20 where active && recovered == nil {\n                                    Thread.sleep(forTimeInterval: 0.05)\n                                    recovered = queue.sync {\n                                        guard let image = latest else { return nil }\n                                        return encode(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: true)\n                                    }\n                                }\n                                guard let recovered else { throw TailingError.timeout("等待 H.264 编码画面") }\n                                try connection.sendH264(recovered.data)\n                                first = false\n                                report("正在投屏 · \\(connection.outputDimensions.width)×\\(connection.outputDimensions.height) · H.264")\n                                continue\n                            }\n                            try connection.sendH264(result.data)\n                            first = false\n                            report("正在投屏 · \\(connection.outputDimensions.width)×\\(connection.outputDimensions.height) · H.264")\n                        }\n',
+        '                        var first = true\n                        var lastNoFrameLog = 0.0\n                        while active {\n                            try connection.checkHealth()\n                            let ready = queue.sync { latest != nil }\n                            if !ready {\n                                // 长时间没有可编码画面时说明为什么：仪表会因此收不到帧而断开。\n                                let now = ProcessInfo.processInfo.systemUptime\n                                if now - lastNoFrameLog >= 5 {\n                                    lastNoFrameLog = now\n                                    onLog("极核等待画面：解码器尚未产出图像（未收到可解码的 IDR/参数集）")\n                                }\n                                Thread.sleep(forTimeInterval: 0.05); continue\n                            }\n                            let pullStarted = ProcessInfo.processInfo.systemUptime\n                            try connection.waitForH264Request()\n                            statsPullCount += 1\n                            statsPullWait += ProcessInfo.processInfo.systemUptime - pullStarted\n                            guard active else { break }\n                            // 拉模型：仪表拉一帧、等一帧；拉到请求后，等到「新解码帧」再编码发送。\n                            // 之前是无条件编码「最新」帧；仪表拉得比 CarPlay 出帧快时，会把同一帧\n                            // 反复编码，CPU 被重复编码占满，表现为画面卡顿、导航更新延迟。\n                            // 画面静止（没有新帧）时最多等 150ms，再强制关键帧发一次，\n                            // 不能重发 P 帧——重复解码同一 P 帧会让参考帧漂移，画面会逐渐错位。\n                            var generation = queue.sync { latestGeneration }\n                            var waited = 0.0\n                            while active, generation == lastSentGeneration, waited < 0.15 {\n                                Thread.sleep(forTimeInterval: 0.005)\n                                waited += 0.005\n                                generation = queue.sync { latestGeneration }\n                            }\n                            let isNewFrame = generation != lastSentGeneration\n                            statsFrameWait += waited\n                            let encodeStarted = ProcessInfo.processInfo.systemUptime\n                            let encoded = queue.sync { () -> (frame: H264EncodedFrame, generation: UInt64)? in\n                                guard active, let image = latest else { return nil }\n                                let current = latestGeneration\n                                guard let frame = encode(image, at: ProcessInfo.processInfo.systemUptime,\n                                                         forceKeyframe: first || !isNewFrame) else { return nil }\n                                return (frame, current)\n                            }\n                            if let encoded {\n                                lastSentGeneration = encoded.generation\n                                sentPicture = true\n                                statsEncode += ProcessInfo.processInfo.systemUptime - encodeStarted\n                                encodedFrameCount += 1\n                                try connection.sendH264(encoded.frame.data)\n                                sentFrameCount += 1\n                                first = false\n                                report("正在投屏 · \\(connection.outputDimensions.width)×\\(connection.outputDimensions.height) · H.264")\n                                logSendStatsIfNeeded()\n                                continue\n                            }\n                            // 编码暂不可用（例如锁屏切换的瞬间）：短暂重试，仍失败才拆链路。\n                            var recovered: (frame: H264EncodedFrame, generation: UInt64)?\n                            for _ in 0..<10 where active && recovered == nil {\n                                Thread.sleep(forTimeInterval: 0.05)\n                                recovered = queue.sync { () -> (frame: H264EncodedFrame, generation: UInt64)? in\n                                    guard let image = latest else { return nil }\n                                    let current = latestGeneration\n                                    guard let frame = encode(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: true) else { return nil }\n                                    return (frame, current)\n                                }\n                            }\n                            guard let recovered else { throw TailingError.timeout("等待 H.264 编码画面") }\n                            lastSentGeneration = recovered.generation\n                            sentPicture = true\n                            statsEncode += ProcessInfo.processInfo.systemUptime - encodeStarted\n                            encodedFrameCount += 1\n                            try connection.sendH264(recovered.frame.data)\n                            sentFrameCount += 1\n                            first = false\n                            report("正在投屏 · \\(connection.outputDimensions.width)×\\(connection.outputDimensions.height) · H.264")\n                            logSendStatsIfNeeded()\n                        }\n',
+        'logSendStatsIfNeeded()',
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        '            private func encode(_ image: CVPixelBuffer, at now: Double, forceKeyframe: Bool) -> H264EncodedFrame? {\n                do {\n                    if encoder == nil {\n',
+        '            private func encode(_ image: CVPixelBuffer, at now: Double, forceKeyframe: Bool) -> H264EncodedFrame? {\n                do {\n                    // 回到前台后尝试恢复硬件编码：软件编码在 1024×480 下 CPU 占用明显更高，\n                    // 是锁屏后画面卡顿、导航更新延迟的主要来源。每 10 秒最多尝试一次。\n                    if softwareEncoding, now - lastHardwareProbeAt >= 10,\n                       UIApplication.shared.applicationState == .active {\n                        lastHardwareProbeAt = now\n                        softwareEncoding = false\n                        encoder?.invalidate()\n                        encoder = nil\n                        lastKeyframe = -.infinity\n                        onLog("极核编码器：尝试恢复硬件编码")\n                    }\n                    if encoder == nil {\n',
+        '极核编码器：尝试恢复硬件编码',
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        '            private func logCodecFailure(_ stage: String, _ error: Error) {\n',
+        '            /// 每 10 秒输出一次发送/编码统计，便于判断卡顿来自拉帧、编码还是重复工作。\n            private func logSendStatsIfNeeded() {\n                let now = ProcessInfo.processInfo.systemUptime\n                guard now - lastStatsAt >= 10 else { return }\n                if lastStatsAt == 0 {\n                    lastStatsAt = now\n                    sentFrameCount = 0\n                    encodedFrameCount = 0\n                    statsEncode = 0\n                    statsPullWait = 0\n                    statsFrameWait = 0\n                    statsPullCount = 0\n                    return\n                }\n                let elapsed = max(0.001, now - lastStatsAt)\n                let sentRate = Double(sentFrameCount) / elapsed\n                let newRate = Double(encodedFrameCount) / elapsed\n                let encodeMs = encodedFrameCount > 0 ? statsEncode / Double(encodedFrameCount) * 1000 : 0\n                let frameMs = statsPullCount > 0 ? statsFrameWait / Double(statsPullCount) * 1000 : 0\n                let pullMs = statsPullCount > 0 ? statsPullWait / Double(statsPullCount) * 1000 : 0\n                let mode = softwareEncoding ? "软件编码" : "硬件编码"\n                onLog(String(format: "极核发送 %.1f FPS（新帧 %.1f FPS，编码 %.1fms，等新帧 %.1fms，拉帧等待 %.1fms，%@）",\n                             sentRate, newRate, encodeMs, frameMs, pullMs, mode as NSString))\n                lastStatsAt = now\n                sentFrameCount = 0\n                encodedFrameCount = 0\n                statsEncode = 0\n                statsPullWait = 0\n                statsFrameWait = 0\n                statsPullCount = 0\n            }\n            private func logCodecFailure(_ stage: String, _ error: Error) {\n',
+        'private func logSendStatsIfNeeded',
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        '                request = try TailingProtocol.readAuxiliary { try socket.readExactly($0, timeout: 5) }\n',
+        '                // 仪表短暂停顿不应拆掉整条投屏；与独立 TailingConnection 一致放宽到 20 秒。\n                request = try TailingProtocol.readAuxiliary { try socket.readExactly($0, timeout: 20) }\n',
+        'timeout: 20',
     ),
 ]
 
