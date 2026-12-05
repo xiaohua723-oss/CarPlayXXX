@@ -532,51 +532,13 @@ LINK_FIXES = [
     # ---- 转码路径：拉模型下保证每个请求都立刻有回应（防止仪表积压请求后判超时）----
     (
         "ZeehoOutput.swift",
-        "                        var first = true\n"
-        "                        var nextFrame = ProcessInfo.processInfo.systemUptime\n",
-        "                        var first = true\n"
-        "                        var nextFrame = ProcessInfo.processInfo.systemUptime\n"
-        "                        var lastSent: Data?\n",
-        "var lastSent: Data?",
-    ),
-    (
-        "ZeehoOutput.swift",
         "                            let remaining = nextFrame - ProcessInfo.processInfo.systemUptime\n"
         "                            if remaining > 0 { Thread.sleep(forTimeInterval: min(remaining, 0.04)); continue }\n"
         "                            try connection.waitForH264Request()\n",
-        "                            // 仪表是「拉一帧、等一帧」模型：每个请求都必须立刻有回应。\n"
-        "                            // 先读请求；若还没到本帧编码时间，就重发上一帧（解码器可安全重复解同一帧），\n"
-        "                            // 这样编码变慢也不会让仪表积压请求、进而判定超时断开。\n"
-        "                            try connection.waitForH264Request()\n"
-        "                            let pullTime = ProcessInfo.processInfo.systemUptime\n"
-        "                            if let lastSent {\n"
-        "                                let remaining = nextFrame - pullTime\n"
-        "                                if remaining > 0 {\n"
-        "                                    try connection.sendH264(lastSent)\n"
-        "                                    continue\n"
-        "                                }\n"
-        "                            }\n",
-        "let pullTime = ProcessInfo.processInfo.systemUptime",
-    ),
-    (
-        "ZeehoOutput.swift",
-        "                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(frameRate.rawValue)\n",
-        "                            nextFrame = pullTime + 1.0 / Double(frameRate.rawValue)\n",
-        "nextFrame = pullTime + 1.0 / Double(frameRate.rawValue)",
-    ),
-    (
-        "ZeehoOutput.swift",
-        "                            try connection.sendH264(result.data)\n",
-        "                            lastSent = result.data\n"
-        "                            try connection.sendH264(result.data)\n",
-        "lastSent = result.data",
-    ),
-    (
-        "ZeehoOutput.swift",
-        "                                try connection.sendH264(recovered.data)\n",
-        "                                lastSent = recovered.data\n"
-        "                                try connection.sendH264(recovered.data)\n",
-        "lastSent = recovered.data",
+        "                            // 拉模型：仪表拉一帧，就立刻编码并发送「最新」帧；\n"
+        "                            // 不做帧率节流、也不重发旧帧（重发会让画面停在旧帧，表现为模糊/跳变/错乱）。\n"
+        "                            try connection.waitForH264Request()\n",
+        "拉模型：仪表拉一帧，就立刻编码并发送",
     ),
     # ---- 布防状态持久化：App 重启后仍能继续自动重连 ----
     (
@@ -640,35 +602,38 @@ LINK_FIXES = [
         "                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(ZeehoOutput.fps)\n",
         "                        var first = true\n"
         "                        var nextFrame = ProcessInfo.processInfo.systemUptime\n"
-        "                        var lastSent: Data?\n"
+        "                        var lastNoFrameLog = 0.0\n"
         "                        while active {\n"
         "                            try connection.checkHealth()\n"
         "                            let ready = queue.sync { latest != nil }\n"
-        "                            if !ready { Thread.sleep(forTimeInterval: 0.05); continue }\n"
-        "                            // 拉模型：每个请求都必须立刻有回应；没到编码时间就重发上一帧，\n"
-        "                            // 否则请求积压会让仪表判定超时并关闭会话。\n"
-        "                            try connection.waitForH264Request()\n"
-        "                            let pullTime = ProcessInfo.processInfo.systemUptime\n"
-        "                            if let lastSent, nextFrame > pullTime {\n"
-        "                                try connection.sendH264(lastSent)\n"
-        "                                continue\n"
+        "                            if !ready {\n"
+        "                                // 长时间没有可编码画面时说明为什么：仪表会因此收不到帧而断开。\n"
+        "                                let now = ProcessInfo.processInfo.systemUptime\n"
+        "                                if now - lastNoFrameLog >= 5 {\n"
+        "                                    lastNoFrameLog = now\n"
+        "                                    onLog(\"极核等待画面：解码器尚未产出图像（未收到可解码的 IDR/参数集）\")\n"
+        "                                }\n"
+        "                                Thread.sleep(forTimeInterval: 0.05); continue\n"
         "                            }\n"
-        "                            nextFrame = pullTime + 1.0 / Double(ZeehoOutput.fps)\n",
-        "let pullTime = ProcessInfo.processInfo.systemUptime",
+        "                            // 拉模型：仪表拉一帧，就立刻编码并发送「最新」帧；\n"
+        "                            // 不做帧率节流、也不重发旧帧（重发会让画面停在旧帧，表现为模糊/跳变/错乱）。\n"
+        "                            try connection.waitForH264Request()\n"
+        "                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(ZeehoOutput.fps)\n",
+        "拉模型：仪表拉一帧，就立刻编码并发送",
     ),
     (
         "Zeeho62Legacy.swift",
         "                                try connection.sendH264(recovered.data)\n",
-        "                                lastSent = recovered.data\n"
+        "                                sentPicture = true\n"
         "                                try connection.sendH264(recovered.data)\n",
-        "lastSent = recovered.data",
+        "                                sentPicture = true\n                                try connection.sendH264(recovered.data)",
     ),
     (
         "Zeeho62Legacy.swift",
         "                            try connection.sendH264(result.data)\n",
-        "                            lastSent = result.data\n"
+        "                            sentPicture = true\n"
         "                            try connection.sendH264(result.data)\n",
-        "lastSent = result.data",
+        "                            sentPicture = true\n                            try connection.sendH264(result.data)",
     ),
     (
         "Zeeho62Legacy.swift",
@@ -686,6 +651,163 @@ LINK_FIXES = [
         "        ensureInstrumentAutoStartTimer()\n"
         "        refreshNetworkAddresses()\n",
         "冷启动时 setup 阶段 App 还是 inactive",
+    ),
+    # ---- 锁屏/后台编码器不可用：-12903(kVTVideoDecoderNotAvailableNowErr)/-12908 → 降级软件编码 ----
+    (
+        "NinebotH264Encoder.swift",
+        "    init(width: Int, height: Int, fps: Int, bitrate: Int, prioritizeQuality: Bool = false,\n"
+        "         profileLevel: CFString = kVTProfileLevel_H264_Baseline_AutoLevel,\n"
+        "         output: @escaping (Result<H264EncodedFrame, Error>) -> Void) throws {\n",
+        "    init(width: Int, height: Int, fps: Int, bitrate: Int, prioritizeQuality: Bool = false,\n"
+        "         profileLevel: CFString = kVTProfileLevel_H264_Baseline_AutoLevel,\n"
+        "         softwareOnly: Bool = false,\n"
+        "         output: @escaping (Result<H264EncodedFrame, Error>) -> Void) throws {\n",
+        "softwareOnly: Bool = false,",
+    ),
+    (
+        "NinebotH264Encoder.swift",
+        "        let (status, created) = create(nil)\n",
+        "        // 锁屏/后台时硬件编码器会返回 NotAvailableNow（-12903/-12908），\n"
+        "        // 现象是「没有帧 → 仪表等不到 → 关闭视频通道」。显式要求软件编码可让后台持续出帧。\n"
+        "        var specification: CFDictionary?\n"
+        "        if softwareOnly, #available(iOS 17.0, macOS 10.9, *) {\n"
+        "            specification = [\"EnableHardwareAcceleratedVideoEncoder\" as CFString: false] as CFDictionary\n"
+        "        }\n"
+        "        let (status, created) = create(specification)\n",
+        "EnableHardwareAcceleratedVideoEncoder",
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        "            private var encoder: H264Encoder?\n",
+        "            private var encoder: H264Encoder?\n"
+        "            /// 硬件编码器在锁屏/后台不可用（-12903/-12908）后，改用软件编码继续出帧。\n"
+        "            private var softwareEncoding = false\n",
+        "private var softwareEncoding = false",
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        "                                                  fps: ZeehoOutput.fps, bitrate: 2_500_000) { [weak self] result in\n",
+        "                                                  fps: ZeehoOutput.fps, bitrate: 2_500_000,\n"
+        "                                                  softwareOnly: softwareEncoding) { [weak self] result in\n",
+        "softwareOnly: softwareEncoding) {",
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        "                    lock.withLock { encoded = nil }\n"
+        "                    logCodecFailure(\"编码\", error)\n",
+        "                    lock.withLock { encoded = nil }\n"
+        "                    // -12903 = kVTVideoDecoderNotAvailableNowErr，-12908 = kVTVideoEncoderNotAvailableNowErr：\n"
+        "                    // 都表示「现在不可用、稍后可恢复」，锁屏/后台会触发；换软件编码继续出帧。\n"
+        "                    if case H264EncoderError.encode(let status) = error, status == -12903 || status == -12908 {\n"
+        "                        softwareEncoding = true\n"
+        "                    }\n"
+        "                    logCodecFailure(\"编码\", error)\n",
+        "-12908 = kVTVideoEncoderNotAvailableNowErr",
+    ),
+    (
+        "ZeehoOutput.swift",
+        "        private var encoder: H264Encoder?\n",
+        "        private var encoder: H264Encoder?\n"
+        "        /// 硬件编码器在锁屏/后台不可用后改用软件编码。\n"
+        "        private var softwareEncoding = false\n",
+        "private var softwareEncoding = false",
+    ),
+    (
+        "ZeehoOutput.swift",
+        "                                              profileLevel: profileLevel) { [weak self] result in\n",
+        "                                              profileLevel: profileLevel,\n"
+        "                                              softwareOnly: softwareEncoding) { [weak self] result in\n",
+        "softwareOnly: softwareEncoding) {",
+    ),
+    (
+        "ZeehoOutput.swift",
+        "                encoder?.invalidate()\n"
+        "                encoder = nil\n"
+        "                lastKeyframe = -.infinity\n"
+        "                lock.withLock { encoded = nil }\n"
+        "                logCodecFailure(CWL(\"编码\"), error)\n",
+        "                encoder?.invalidate()\n"
+        "                encoder = nil\n"
+        "                lastKeyframe = -.infinity\n"
+        "                lock.withLock { encoded = nil }\n"
+        "                if case H264EncoderError.encode(let status) = error, status == -12903 || status == -12908 {\n"
+        "                    softwareEncoding = true\n"
+        "                }\n"
+        "                logCodecFailure(CWL(\"编码\"), error)\n",
+        "if case H264EncoderError.encode(let status) = error, status == -12903 || status == -12908 {",
+    ),
+    # 编码器模式自述：日志里明确说明当前是硬件还是软件编码，不必靠猜
+    (
+        "Zeeho62Legacy.swift",
+        "            /// 硬件编码器在锁屏/后台不可用（-12903/-12908）后，改用软件编码继续出帧。\n"
+        "            private var softwareEncoding = false\n",
+        "            /// 硬件编码器在锁屏/后台不可用（-12903/-12908）后，改用软件编码继续出帧。\n"
+        "            private var softwareEncoding = false\n"
+        "            private var loggedEncoderMode: Bool?\n",
+        "loggedEncoderMode: Bool?",
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        "                            self.lock.withLock { self.encoded = result }\n"
+        "                        }\n"
+        "                        lastKeyframe = -.infinity\n",
+        "                            self.lock.withLock { self.encoded = result }\n"
+        "                        }\n"
+        "                        lastKeyframe = -.infinity\n"
+        "                        if loggedEncoderMode != softwareEncoding {\n"
+        "                            loggedEncoderMode = softwareEncoding\n"
+        "                            onLog(softwareEncoding ? \"极核编码器：软件编码\" : \"极核编码器：硬件编码\")\n"
+        "                        }\n",
+        "极核编码器：软件编码",
+    ),
+    (
+        "Zeeho62Legacy.swift",
+        "                    if case H264EncoderError.encode(let status) = error, status == -12903 || status == -12908 {\n"
+        "                        softwareEncoding = true\n"
+        "                    }\n",
+        "                    if case H264EncoderError.encode(let status) = error, status == -12903 || status == -12908 {\n"
+        "                        if !softwareEncoding {\n"
+        "                            softwareEncoding = true\n"
+        "                            onLog(\"极核编码器不可用（\\(status)），切换软件编码\")\n"
+        "                        }\n"
+        "                    }\n",
+        "极核编码器不可用（",
+    ),
+    (
+        "ZeehoOutput.swift",
+        "        /// 硬件编码器在锁屏/后台不可用后改用软件编码。\n"
+        "        private var softwareEncoding = false\n",
+        "        /// 硬件编码器在锁屏/后台不可用后改用软件编码。\n"
+        "        private var softwareEncoding = false\n"
+        "        private var loggedEncoderMode: Bool?\n",
+        "loggedEncoderMode: Bool?",
+    ),
+    (
+        "ZeehoOutput.swift",
+        "                        self.lock.withLock { self.encoded = result }\n"
+        "                    }\n"
+        "                    lastKeyframe = -.infinity\n",
+        "                        self.lock.withLock { self.encoded = result }\n"
+        "                    }\n"
+        "                    lastKeyframe = -.infinity\n"
+        "                    if loggedEncoderMode != softwareEncoding {\n"
+        "                        loggedEncoderMode = softwareEncoding\n"
+        "                        onLog(softwareEncoding ? \"极核编码器：软件编码\" : \"极核编码器：硬件编码\")\n"
+        "                    }\n",
+        "极核编码器：硬件编码",
+    ),
+    (
+        "ZeehoOutput.swift",
+        "                if case H264EncoderError.encode(let status) = error, status == -12903 || status == -12908 {\n"
+        "                    softwareEncoding = true\n"
+        "                }\n",
+        "                if case H264EncoderError.encode(let status) = error, status == -12903 || status == -12908 {\n"
+        "                    if !softwareEncoding {\n"
+        "                        softwareEncoding = true\n"
+        "                        onLog(CWL(\"极核编码器不可用（{1}），切换软件编码\", [String(status)]))\n"
+        "                    }\n"
+        "                }\n",
+        "极核编码器不可用（{1}）",
     ),
     # 断开原因取证：失败时标注「本会话到底有没有发出画面」
     (
